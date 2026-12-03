@@ -104,17 +104,24 @@ def snapshot(repo):
         elif p.is_file(): result[name]={'kind':'file','hash':sha(p.read_bytes()),'mode':p.stat().st_mode&0o7777}
     return result
 
-def provenance(repo):
+def checkout_id(repo):
+    return sha(os.fsencode(str(repo)))[:24]
+
+def provenance(repo, *, files=None, path=None):
     repo=checkout(repo)
     try: head=git(repo,'rev-parse','HEAD').decode().strip()
     except ValueError: head=None
     branch=git(repo,'symbolic-ref','--short','-q','HEAD').decode().strip() if head is None else subprocess.run(
         ['git','-C',str(repo),'branch','--show-current'],capture_output=True,text=True).stdout.strip()
-    files=snapshot(repo)
-    return {'id':sha(os.fsencode(str(repo)))[:24],'checkout':str(repo),
+    status=['status','--porcelain','--untracked-files=normal']
+    if path is not None:
+        status=['--literal-pathspecs',*status,'--',path]
+        source={'source_scope':'file','source_state':None}
+    else:
+        source={'source_state':sha(canonical(snapshot(repo) if files is None else files).encode())}
+    return {'id':checkout_id(repo),'checkout':str(repo),
         'git_common_dir':git(repo,'rev-parse','--path-format=absolute','--git-common-dir').decode().strip(),
-        'branch':branch,'head':head,'source_state':sha(canonical(files).encode()),
-        'dirty':bool(git(repo,'status','--porcelain','--untracked-files=normal'))}
+        'branch':branch,'head':head,**source,'dirty':bool(git(repo,*status))}
 
 def validate_config(value):
     if not isinstance(value,dict): raise ValueError('Configuration must be an object')
@@ -157,6 +164,6 @@ class Context:
         state=state or os.environ.get('GRAPH_LOOP_STATE_DIR')
         self.state=Path(state).expanduser().resolve() if state else self.home/'.local/state/graph-loop'
     def config(self):return load(self.state/'config.json',{})
-    def local(self,repo):return self.state/'checkouts'/provenance(repo)['id']
+    def local(self,repo):return self.state/'checkouts'/checkout_id(checkout(repo))
     def emit(self,repo,kind,error):
         save(self.local(repo)/'pending'/('error-'+identifier(kind)+'.json'),{'kind':kind,'error':str(error),'at':now()})

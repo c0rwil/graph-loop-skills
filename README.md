@@ -94,8 +94,8 @@ are scanned or selected by name.
 ```sh
 graph-loop workspace register product \
   api=/path/to/api-checkout web=/path/to/web-checkout --spec api:specs/behavior.json
-graph-loop --repo /path/to/api-checkout refresh
-graph-loop --repo /path/to/web-checkout refresh
+graph-loop --repo /path/to/api-checkout refresh --code-only
+graph-loop --repo /path/to/web-checkout refresh --code-only
 graph-loop workspace merge product
 graph-loop workspace align product --run
 ```
@@ -122,27 +122,28 @@ graph-loop --repo /path/to/api-checkout check --criterion AC-1 -- python3 -m uni
 
 ## Automatic work
 
-Primary-turn hooks refresh code; Stop/idle refreshes after edits. Optional explicit
-`graph-loop --repo PATH git-hooks` preserves existing post-commit, post-checkout,
-post-merge and post-rewrite hooks and adds code refresh. Workspace inputs remerge
-after local refresh. Workers suppress recursive lifecycle hooks.
+Primary prompts and Stop/idle after potential edits request code refresh in the
+background. Refresh requests share one worker per checkout, and an unchanged
+graph is reused. Queries refresh code before answering. Workspace graphs remerge
+when local inputs change. Optional `graph-loop --repo PATH git-hooks` adds code
+refresh while preserving existing Git hooks.
 
-Changed eligible text is extracted from its **complete input**, in bounded batches.
-Unchanged hashes reuse stamps. Media, oversized, failed and incomplete inputs
-remain pending. Exact coverage/source hashes and extraction provenance are checked;
-shrink guards retain prior graphs. Shunt summaries never replace extraction input.
+Use `graph-loop refresh --harness codex` (or `claude` or `opencode`) to extract
+changed documents in bounded batches from their complete text. Code refreshes
+reuse current document data. Media, oversized, failed and deferred inputs remain
+visible in `graph-loop status`. Use `refresh --code-only` for a manual code refresh.
 
-Exact source reads and checks create receipts with checkout/source/output hashes,
-ranges or explicit exits, timestamps and session/tool identity when available.
-Native hooks verify only supported result shapes and stable pre/post source states.
-Graph queries and worker summaries remain unverified observations. A pipeline's
-outer exit or absent exit metadata cannot establish check success.
+Use `graph-loop read` and `graph-loop check` for verified receipts with checkout
+provenance, exact ranges or explicit exits, and source/output hashes. Supported
+native file reads produce receipts for the observed file and revision. Graph
+queries and worker summaries are observations. Run checks through `check` to
+verify the exit status and detect changes to the checkout during the command.
 
-Completed primary turns curate at most three meaningful, explicitly agent-authored
-findings from current verified receipts and the final conclusion. Equivalent
-source/check evidence and outcomes deduplicate; corrected findings require actual
-corrections. Actual related graph nodes link when available. Saving findings runs
-deterministic Graphify reflection. Provenance alone never proves all criteria.
+Use `graph-loop finding` to save a conclusion from current verified receipts or
+`graph-loop curate --harness codex --conclusion 'What the checks demonstrated'`
+to request up to three findings. Saving a finding runs deterministic Graphify
+reflection. Equivalent evidence deduplicates, and corrections require an actual
+correction. Evaluate each acceptance criterion against the relevant evidence.
 
 ## Shunt
 
@@ -177,8 +178,27 @@ adapter expose the same validated 12 operations as the CLI.
 ```sh
 graph-loop doctor
 graph-loop prompt kickoff --request 'Implement the requested behavior'
-python3 gl.py install --platform all --provider native --dry-run  # update preview
-python3 gl.py install --platform all --provider native            # update links/config
+```
+
+Run the updater from your installed checkout.
+
+```sh
+python3 scripts/update.py --dry-run
+python3 scripts/update.py
+```
+
+It fast-forwards a clean checkout to its tracked upstream and reapplies the
+saved harness, provider, path and dependency settings. The preview shows the
+install plan for the current files and skips network access. Use `--state-dir PATH`
+for a custom state directory. For an archive or a checkout you already updated,
+use `python3 scripts/update.py --local-only`.
+
+If your checkout predates the updater, fetch it once with `git pull --ff-only`
+and run `python3 scripts/update.py --local-only`. Reopen your harnesses after an
+update. If you use the OpenCode background service, run `opencode service restart`
+when it is idle.
+
+```sh
 graph-loop uninstall --dry-run
 graph-loop uninstall
 ```

@@ -13,6 +13,13 @@ Dry-run computes its plan without creating directories, locks or dependency file
 Explicit `--replace` records backups. Uninstall restores unchanged owned values
 and replacement backups while preserving subsequent user edits/additions.
 
+The updater reads the saved install settings and reuses the owned install plan.
+A remote update stops on local source edits, diverged history or an install conflict. Use
+`scripts/update.py --local-only` to reapply the current source after resolving a
+conflict or updating an archive. The updater reuses the installed Graphify
+executable. If a release changes the dependency pin, follow that release's
+dependency instructions before reapplying the installer.
+
 External state contains:
 
 - `checkouts/ID/graph.json`: one canonical exact-checkout graph; IDs hash canonical
@@ -44,7 +51,10 @@ local checks do not establish deployed compatibility.
 ID -- PROGRAM ARG...` captures explicit exit status, output hash, bounded excerpt,
 working-tree provenance and full local logs. Mutating checks invalidate their
 own freshness. Shell pipelines remain unverified even when the outer exit is zero.
-Unknown/failed native result formats never become successful verified reads.
+Supported native reads record the observed range, file hash, mode and Git
+revision. Those receipts expire when the file or revision changes. Explicit
+reads and checks use full working-tree provenance. Use `check` to record test or
+build evidence from a command.
 
 `finding --text TEXT --receipts ID... --outcome useful|dead_end|corrected` requires
 current verified receipts. Corrections need both `--corrects FINDING_ID` and
@@ -52,10 +62,19 @@ current verified receipts. Corrections need both `--corrects FINDING_ID` and
 Source rereads cannot manufacture corroboration. Graph links refer to actual
 relevant node IDs. Reflection is deterministic; findings remain agent-authored.
 
-Primary lifecycle refreshes run at supported new-turn hooks. Claude/Codex Stop and
-OpenCode's native idle event refresh and curate from actual receipts/conclusion.
-The V2 adapter ignores child sessions. Worker environment/flags prevent recursion.
-A failed automatic task is recorded pending, never hidden as completed work.
+New prompts request code refresh at most once every 30 seconds per checkout
+unless a tool may have changed files. Claude/Codex Stop and OpenCode idle request
+another refresh after edits or shell commands. The hook starts a detached
+process and returns. A per-checkout lock coalesces requests while refresh is
+running. If edits race a refresh, the next hook or query can reconcile them.
+The V2 adapter skips child sessions and reuses the last observed model. Repo
+instructions supply the workflow once. Worker environment flags prevent recursion.
+Use `status` for freshness and errors and `query` to wait for current code.
+
+Model workers run when requested, including on `refresh` for document extraction
+and `curate --conclusion TEXT` for receipt-backed findings. Use `--harness` to
+choose the worker transport. Code-only refresh preserves semantic data for
+unchanged documents and marks changed or new documents pending.
 Git refresh hooks are installed only for explicitly chosen repositories; originals
 are backed up and invoked with original arguments/stdin/exit behavior. Shared Git
 hook dispatch refreshes only the registered exact checkout, never sibling worktrees

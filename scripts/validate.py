@@ -22,6 +22,7 @@ def main():
     for p in [*ROOT.glob('graph_loop/*.py'),ROOT/'README.md',*ROOT.glob('docs/*.md')]:
         assert not re.search(r'/Users/[A-Za-z0-9_-]+|/home/[A-Za-z0-9_-]+',p.read_text()),p
     subprocess.run(['node','--check','adapters/opencode.mjs'],cwd=ROOT,check=True)
+    subprocess.run(['node','--test','tests/opencode_hooks.mjs'],cwd=ROOT,check=True)
     subprocess.run([sys.executable,'-m','unittest','discover','-s','tests','-v'],cwd=ROOT,check=True)
     print('Seven skills, resource links, no hardcoded private home, Python/JS syntax and isolated contracts passed.')
 if __name__=='__main__':main()

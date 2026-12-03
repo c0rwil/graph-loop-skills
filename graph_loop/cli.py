@@ -16,7 +16,7 @@ def parser():
     sub.add_parser('doctor');sub.add_parser('mcp');sub.add_parser('tools')
     s=sub.add_parser('invoke');s.add_argument('name');s.add_argument('--input',default='-')
     s=sub.add_parser('hook');s.add_argument('--harness',choices=['opencode','codex','claude'],required=True)
-    sub.add_parser('git-hooks');sub.add_parser('git-refresh')
+    sub.add_parser('git-hooks');sub.add_parser('git-refresh');sub.add_parser('hook-refresh')
     s=sub.add_parser('refresh');s.add_argument('--harness',default='codex');s.add_argument('--code-only',action='store_true');s.add_argument('--allow-shrink',action='store_true')
     sub.add_parser('status')
     s=sub.add_parser('workspace');s.add_argument('action',choices=['register','merge','align']);s.add_argument('name');s.add_argument('members',nargs='*');s.add_argument('--spec');s.add_argument('--run',action='store_true')
@@ -25,6 +25,7 @@ def parser():
     s=sub.add_parser('read');s.add_argument('path');s.add_argument('--start',type=int,default=1);s.add_argument('--end',type=int)
     s=sub.add_parser('check');s.add_argument('--criterion');s.add_argument('--timeout',type=int,default=120);s.add_argument('argv',nargs=argparse.REMAINDER)
     s=sub.add_parser('finding');s.add_argument('--text',required=True);s.add_argument('--receipts',nargs='+',required=True);s.add_argument('--outcome',default='useful');s.add_argument('--correction');s.add_argument('--corrects')
+    s=sub.add_parser('curate');s.add_argument('--conclusion',required=True);s.add_argument('--harness',choices=['opencode','codex','claude'],default='codex');s.add_argument('--session')
     s=sub.add_parser('bulk-read');s.add_argument('--question',required=True);s.add_argument('--paths',nargs='+',required=True);s.add_argument('--harness',default=os.environ.get('SHUNT_HARNESS','codex'))
     s=sub.add_parser('code-write');s.add_argument('--spec',required=True);s.add_argument('--reference',required=True);s.add_argument('--target');s.add_argument('--harness',default=os.environ.get('SHUNT_HARNESS','codex'))
     s=sub.add_parser('prompt');s.add_argument('name');s.add_argument('--request');s.add_argument('--spec')
@@ -69,6 +70,7 @@ def main():
                 except Exception:pass
                 result={'systemMessage':'Graph Loop pending: '+str(exc)[:1000]}
         elif c=='git-hooks':result=hooks.git_hooks(ctx,args.repo)
+        elif c=='hook-refresh':result=hooks.background_refresh(ctx,args.repo)
         elif c=='git-refresh':
             repo=checkout(args.repo)
             if not (ctx.local(repo)/'registered.json').exists():return 0
@@ -85,6 +87,7 @@ def main():
             argv=args.argv[1:] if args.argv and args.argv[0]=='--' else args.argv
             result=api.call(ctx,'check',{'repo':args.repo,'argv':argv,'timeout':args.timeout,**({'criterion':args.criterion} if args.criterion else {})})
         elif c=='finding':result=api.call(ctx,'finding',{k:v for k,v in {'repo':args.repo,'text':args.text,'receipts':args.receipts,'outcome':args.outcome,'correction':args.correction,'corrects':args.corrects}.items() if v is not None})
+        elif c=='curate':result=runtime.curate(ctx,checkout(args.repo),args.harness,args.conclusion,args.session)
         elif c=='bulk-read':result=api.call(ctx,'bulk_read',{'repo':args.repo,'paths':args.paths,'question':args.question,'harness':args.harness});print(result['text']);return 0
         elif c=='code-write':
             result=api.call(ctx,'code_write',{k:v for k,v in {'repo':args.repo,'reference':args.reference,'spec':args.spec,'harness':args.harness,'target':args.target}.items() if v is not None})

@@ -1,7 +1,22 @@
 # Validation results
 
-Executed 2026-11-09 on macOS. Python 3.14.7, Git, Node.js, Codex CLI 0.167.0,
-Claude Code 2.1.304, OpenCode 2.2.6, isolated graphifyy 0.9.104.
+## Hook and updater validation
+
+The December 2026 checks exercised the prompt and completion hooks without model
+calls, native scoped source evidence, background code refresh, and an isolated
+Git upgrade that retained custom paths and provider settings. The updater tests
+also rejected dirty and diverged checkouts.
+
+On a fixture with 1,800 files and simulated document worker delays, median time
+inside the prompt hook fell from 1.13 seconds to 21 ms. The updated hook did no
+foreground repository snapshots or model calls. OpenCode 2.2.6 loaded all 12
+native tools on a restarted local service. Codex and Claude hook commands were
+exercised using their installed configuration.
+
+## Initial bundle validation
+
+Executed 2026-11-09 on macOS with Python 3.14.7, Git, Node.js, Codex CLI 0.167.0,
+Claude Code 2.1.304, OpenCode 2.2.6 and isolated graphifyy 0.9.104.
 
 ## Reproducible checks
 
@@ -81,11 +96,11 @@ containing tool actions are rejected afterward. A completion marker detects comm
 truncation but cannot prove semantic completeness of generated code. Receipt
 provenance alone never proves every acceptance criterion or deployed compatibility.
 
-The real-home plan was dry-run only. Four existing Ponytail/Ponytail Review links
+The initial real-home plan was a dry run. Four existing Ponytail/Ponytail Review links
 in Claude/OpenCode were reported as conflicts and preserved. Applying replacement
 requires an explicit --replace installation, which retains backups. All six
 installation variants and full dependency setup completed in isolated homes.
-No commit, push or remote was created. Runtime logs, credentials, graphs, semantic
-stamps and generated fixture files remain outside the canonical repository.
+Runtime logs, credentials, graphs, semantic stamps and generated fixture files
+remain outside the canonical repository.
 Restart harnesses after applying installation; review Codex hooks normally in
 /hooks and follow native MCP/project trust. No trust bypass was persisted.

@@ -15,8 +15,9 @@ def graph_edges(graph):return graph.get('links',graph.get('edges',[]))
 
 def status(ctx,repo):
     repo=checkout(repo);directory=ctx.local(repo);p=provenance(repo)
-    return {'repository':p,'graph':str(directory/'graph.json'),'meta':load(directory/'meta.json',{}),
-        'current':load(directory/'meta.json',{}).get('source_state')==p['source_state'],
+    graph=directory/'graph.json';meta=load(directory/'meta.json',{})
+    return {'repository':p,'graph':str(graph),'meta':meta,
+        'current':graph.is_file() and all(meta.get(key)==value for key,value in p.items()),
         'pending':[load(f) for f in sorted((directory/'pending').glob('*.json'))]}
 
 def check_semantic(result, batch):
@@ -43,23 +44,25 @@ def check_semantic(result, batch):
         edge['provenance']='AGENT_EXTRACTED';edge['verified']=False
     return result
 
-def documents(ctx,repo,harness,allow_shrink=False):
+def documents(ctx,repo,harness,files,semantic,allow_shrink=False):
     from .workers import text
     cfg={'files':3,'bytes':60000,'lines':2000,'batches':2,**ctx.config().get('docs',{})}
     for key in ('files','bytes','lines','batches'):
         if not isinstance(cfg[key],int) or not 1<=cfg[key]<=({'files':20,'bytes':200000,'lines':10000,'batches':5}[key]):
             raise ValueError('Invalid document batch bound')
     directory=ctx.local(repo);old=load(directory/'documents.json',{});stamps={};pending=[];eligible=[]
-    for name,entry in snapshot(repo).items():
+    for name,entry in files.items():
         path=repo/name
         if entry['kind']!='file':continue
         if path.suffix.lower() not in TEXT:
             if path.suffix.lower() in ('.pdf','.png','.jpg','.mp4','.mp3','.docx'):pending.append({'path':name,'reason':'media requires explicit extraction'})
             continue
         if path.name in ('AGENTS.md','CLAUDE.md','SKILL.md'):continue
-        data=path.read_bytes()
         if old.get(name,{}).get('source_hash')==entry['hash']:
             stamps[name]=old[name];continue
+        if not semantic:
+            pending.append({'path':name,'reason':'awaiting semantic refresh'});continue
+        data=path.read_bytes()
         try:full=data.decode('utf-8')
         except UnicodeDecodeError:pending.append({'path':name,'reason':'non-UTF8 text'});continue
         item={'path':name,'source_hash':entry['hash'],'lines':len(full.splitlines()),'text':full}
@@ -91,11 +94,11 @@ def documents(ctx,repo,harness,allow_shrink=False):
             pending.extend({'path':i['path'],'reason':str(exc)[:500]} for i in batch)
             for i in batch:
                 if i['path'] in old:stamps[i['path']]=old[i['path']]
-    save(directory/'documents.json',stamps)
+    if semantic:save(directory/'documents.json',stamps)
     save(directory/'pending/documents.json',{'kind':'documents','pending':pending,'at':now()})
     nodes={};edges={}
     for path,stamp in stamps.items():
-        if not (repo/path).is_file() or sha((repo/path).read_bytes())!=stamp['source_hash']:continue
+        if files.get(path,{}).get('hash')!=stamp['source_hash']:continue
         result=stamp['result'];mapping={n['id']:'doc:'+sha((n['path']+':'+n['source_hash']+':'+n['id']).encode())[:24] for n in result['nodes']}
         for n in result['nodes']:
             if n['path']==path:nodes[mapping[n['id']]]={**n,'id':mapping[n['id']],'type':'document','source_file':str(repo/n['path']),'verified':False}
@@ -110,43 +113,61 @@ def refresh(ctx,repo,harness='codex',semantic=True,allow_shrink=False,merge=True
     repo=checkout(repo);ctx.active_repo=repo;directory=ctx.local(repo)
     try:
         with lock(directory/'graph.lock'):
-            before=provenance(repo);meta=load(directory/'meta.json',{});previous=load(directory/'graph.json',{})
-            needs=meta.get('source_state')!=before['source_state'] or not previous
-            if needs:
-                with tempfile.TemporaryDirectory(prefix='extract-',dir=directory) as tmp:
-                    r=subprocess.run([graphify(ctx),'extract',str(repo),'--code-only','--no-cluster','--max-workers','1'],
-                        env={**os.environ,'GRAPHIFY_OUT':tmp},capture_output=True,text=True,timeout=300)
-                    if r.returncode:raise ValueError('Graphify extraction failed: '+(r.stderr+r.stdout)[-1500:])
-                    code=load(Path(tmp)/'graph.json')
-                    if not isinstance(code,dict) or not isinstance(code.get('nodes'),list):raise ValueError('Invalid Graphify output')
-                    old_code={'nodes':[n for n in previous.get('nodes',[]) if n.get('type')!='document']}
-                    if old_code.get('nodes') and len(code['nodes'])<len(old_code['nodes'])*0.5 and not allow_shrink:
-                        raise ValueError('Graph shrink guard: >50% of code nodes lost; confirm source and use --allow-shrink')
-            else:
-                code={**previous,'nodes':[n for n in previous.get('nodes',[]) if n.get('type')!='document']}
-                ids={n['id'] for n in code['nodes']};code['links']=[e for e in graph_edges(previous) if e['source'] in ids and e['target'] in ids]
-            doc_nodes,doc_links,pending=(documents(ctx,repo,harness,allow_shrink) if semantic else ([],[],[]))
-            failed_paths={i['path'] for i in pending}
-            if any(n.get('type')=='document' and n.get('path') in failed_paths for n in previous.get('nodes',[])):
-                raise ValueError('Document extraction pending; previous usable graph preserved')
-            graph={**code,'nodes':code['nodes']+doc_nodes,'links':graph_edges(code)+doc_links}
-            graph.pop('edges',None)
-            ids={n['id'] for n in graph['nodes']}
-            graph['links']=[e for e in graph['links'] if e['source'] in ids and e['target'] in ids]
-            if provenance(repo)['source_state']!=before['source_state']:raise ValueError('Source changed during refresh')
-            # Only complete JSON files become visible, and all readers take this same lock.
-            save(directory/'graph.json',graph)
-            meta={**before,'input_graph_hash':sha(canonical(graph).encode()),'refreshed_at':now(),'pending_documents':len(pending)}
-            save(directory/'meta.json',meta)
-            error=directory/'pending/error-refresh.json'
-            if error.exists():error.unlink()
+            files=snapshot(repo)
+            before=provenance(repo,files=files)
+            meta=load(directory/'meta.json',{})
+            graph_file=directory/'graph.json'
+            if semantic or not graph_file.is_file() or any(meta.get(key)!=value for key,value in before.items()):
+                meta=publish_refresh(ctx,repo,directory,before,files,meta,harness,semantic,allow_shrink)
         if merge:
             for path in (ctx.state/'workspaces').glob('*/workspace.json'):
                 workspace=load(path)
-                if any(m['path']==str(repo) for m in workspace['members']):merge_workspace(ctx,workspace['name'])
+                if not any(member['path']==str(repo) for member in workspace['members']):continue
+                status=load(path.with_name('status.json'),{})
+                inputs=status.get('inputs',[])
+                members=[{key:item[key] for key in ('alias','path','id')} for item in inputs]
+                keys=('id','branch','head','dirty','source_state','input_graph_hash')
+                if (path.with_name('graph.json').is_file() and members==workspace['members']
+                    and status.get('spec')==workspace.get('spec') and any(
+                        all(item.get(key)==meta[key] for key in keys) for item in inputs)
+                ):continue
+                merge_workspace(ctx,workspace['name'])
         return meta
     except Exception as exc:
         ctx.emit(repo,'refresh',exc);raise
+
+def publish_refresh(ctx,repo,directory,before,files,meta,harness,semantic,allow_shrink):
+    previous=load(directory/'graph.json',{})
+    if meta.get('source_state')!=before['source_state'] or not previous:
+        with tempfile.TemporaryDirectory(prefix='extract-',dir=directory) as tmp:
+            r=subprocess.run([graphify(ctx),'extract',str(repo),'--code-only','--no-cluster','--max-workers','1'],
+                env={**os.environ,'GRAPHIFY_OUT':tmp},capture_output=True,text=True,timeout=300)
+            if r.returncode:raise ValueError('Graphify extraction failed: '+(r.stderr+r.stdout)[-1500:])
+            code=load(Path(tmp)/'graph.json')
+            if not isinstance(code,dict) or not isinstance(code.get('nodes'),list):raise ValueError('Invalid Graphify output')
+            old_count=sum(n.get('type')!='document' for n in previous.get('nodes',[]))
+            if old_count and len(code['nodes'])<old_count*0.5 and not allow_shrink:
+                raise ValueError('Graph shrink guard: >50% of code nodes lost; confirm source and use --allow-shrink')
+    else:
+        code={**previous,'nodes':[n for n in previous.get('nodes',[]) if n.get('type')!='document']}
+        ids={n['id'] for n in code['nodes']}
+        code['links']=[e for e in graph_edges(previous) if e['source'] in ids and e['target'] in ids]
+    doc_nodes,doc_links,pending=documents(ctx,repo,harness,files,semantic,allow_shrink)
+    failed_paths={i['path'] for i in pending}
+    if semantic and any(n.get('type')=='document' and n.get('path') in failed_paths for n in previous.get('nodes',[])):
+        raise ValueError('Document extraction pending; previous usable graph preserved')
+    graph={**code,'nodes':code['nodes']+doc_nodes,'links':graph_edges(code)+doc_links}
+    graph.pop('edges',None)
+    ids={n['id'] for n in graph['nodes']}
+    graph['links']=[e for e in graph['links'] if e['source'] in ids and e['target'] in ids]
+    after=provenance(repo)
+    if after['source_state']!=before['source_state']:raise ValueError('Source changed during refresh')
+    # Publish only complete graphs under the checkout lock.
+    save(directory/'graph.json',graph)
+    meta={**after,'input_graph_hash':sha(canonical(graph).encode()),'refreshed_at':now(),'pending_documents':len(pending)}
+    save(directory/'meta.json',meta)
+    (directory/'pending/error-refresh.json').unlink(missing_ok=True)
+    return meta
 
 def register(ctx,name,members,spec=None):
     identifier(name)
@@ -190,17 +211,26 @@ def merge_workspace(ctx,name):
                     inputs.append({**member,**p,'input_graph_hash':graph_hash})
             result={'directed':True,'multigraph':True,'graph':{'workspace':name,'inputs':inputs,'spec':config.get('spec'),
                     'merged_at':now(),'deployment_compatibility':'not established'},'nodes':nodes,'links':links}
-            save(directory/'graph.json',result);save(directory/'status.json',{'pending':False,'inputs':inputs,'at':now()})
+            save(directory/'graph.json',result)
+            save(directory/'status.json',{'pending':False,'inputs':inputs,'spec':config.get('spec'),'at':now()})
             return {'workspace':name,'nodes':len(nodes),'links':len(links),'inputs':inputs}
         except Exception as exc:
             save(directory/'status.json',{'pending':True,'error':str(exc),'at':now()});raise
 
 def query(ctx,repo,kind,terms,harness='codex',workspace=None):
-    refresh(ctx,repo,harness)
-    graph=(ctx.state/'workspaces'/identifier(workspace)/'graph.json') if workspace else ctx.local(checkout(repo))/'graph.json'
-    if workspace:merge_workspace(ctx,workspace)
     if kind not in ('query','path','explain'):raise ValueError('Unknown graph query')
     if (kind=='path' and len(terms)!=2) or (kind!='path' and len(terms)!=1):raise ValueError('Incorrect query arguments')
+    if workspace:
+        directory=ctx.state/'workspaces'/identifier(workspace)
+        config=load(directory/'workspace.json')
+        if not config:raise ValueError('Unknown workspace')
+        for member in config['members']:
+            refresh(ctx,member['path'],harness,semantic=False,merge=False)
+        merge_workspace(ctx,workspace)
+    else:
+        refresh(ctx,repo,harness,semantic=False,merge=False)
+        directory=ctx.local(repo)
+    graph=directory/'graph.json'
     argv=[graphify(ctx),kind,*terms,'--graph',str(graph)]
     if kind=='query':argv+=['--budget','1200']
     r=subprocess.run(argv,capture_output=True,text=True,timeout=60)
@@ -208,12 +238,14 @@ def query(ctx,repo,kind,terms,harness='codex',workspace=None):
     return {'observation':r.stdout[:16000],'verified':False,'graph_hash':sha(graph.read_bytes()),
         'limits':'Confirm inferred links in source. No graph path does not prove independence; checkout alignment does not prove deployment compatibility.'}
 
-def receipt(ctx,repo,kind,fields,verified):
-    p=provenance(repo);entry={**fields,'kind':kind,'verified':bool(verified),'repository':p,'at':now()}
+def receipt(ctx,repo,kind,fields,verified,repository=None):
+    p=repository if repository is not None else provenance(repo)
+    entry={**fields,'kind':kind,'verified':bool(verified),'repository':p,'at':now()}
     identity={k:v for k,v in entry.items() if k not in ('at','session_id','tool_call_id','excerpt')}
     rid=sha(canonical(identity).encode());entry['id']=rid
-    path=ctx.local(repo)/'receipts'/f'{rid}.json'
-    with lock(ctx.local(repo)/'receipts.lock'):
+    directory=ctx.state/'checkouts'/p['id']
+    path=directory/'receipts'/f'{rid}.json'
+    with lock(directory/'receipts.lock'):
         existing=load(path,entry)
         observations=existing.get('observations',[])
         observation={'session_id':fields.get('session_id'),'tool_call_id':fields.get('tool_call_id'),'at':now()}
@@ -221,17 +253,29 @@ def receipt(ctx,repo,kind,fields,verified):
         existing['observations']=observations[-20:];save(path,existing)
     return load(path)
 
-def exact_read(ctx,repo,path,start=1,end=None,session=None,tool=None):
-    repo=checkout(repo);p=source_path(repo,path);data=p.read_bytes()
+def read_source(path):
+    if not path.is_file():raise ValueError('Expected a regular source file')
+    with path.open('rb') as file:
+        data=file.read(2000001)
+        mode=os.fstat(file.fileno()).st_mode&0o7777
     if len(data)>2000000:raise ValueError('Use bounded bulk reading for files over 2 MB')
+    return data,mode
+
+def source_excerpt(repo,path,start=1,end=None):
+    p=source_path(repo,path);data,mode=read_source(p)
     lines=data.decode('utf-8').splitlines(keepends=True)
     end=len(lines) if end is None else end
     if not isinstance(start,int) or not isinstance(end,int) or start<1 or end<start or end>len(lines) or end-start>499:
         raise ValueError('Read range must be valid and at most 500 lines')
     output=''.join(lines[start-1:end])
     if len(output.encode())>64000:raise ValueError('Read excerpt exceeds 64 KB')
-    return receipt(ctx,repo,'source',{'path':str(p.relative_to(repo)),'line_start':start,'line_end':end,
-        'source_hash':sha(data),'output_hash':sha(output.encode()),'excerpt':output,'session_id':session,'tool_call_id':tool},True)
+    return {'path':str(p.relative_to(repo)),'line_start':start,'line_end':end,
+        'source_hash':sha(data),'source_mode':mode,'output_hash':sha(output.encode()),'excerpt':output}
+
+def exact_read(ctx,repo,path,start=1,end=None,session=None,tool=None):
+    repo=checkout(repo)
+    fields=source_excerpt(repo,path,start,end)
+    return receipt(ctx,repo,'source',{**fields,'session_id':session,'tool_call_id':tool},True)
 
 def run_check(ctx,repo,argv,timeout=120,criterion=None,session=None,tool=None):
     if not isinstance(argv,list) or not argv or not all(isinstance(v,str) for v in argv) or not 0<timeout<=3600:raise ValueError('Invalid check argv/timeout')
@@ -246,14 +290,25 @@ def run_check(ctx,repo,argv,timeout=120,criterion=None,session=None,tool=None):
     pipeline=argv[0] in ('sh','bash','zsh','fish') and any('|' in a for a in argv[1:])
     return receipt(ctx,repo,'check',{'argv':argv,'exit_code':code,'cwd':str(repo),'criterion':criterion,
         'source_state':before['source_state'],'output_hash':sha(output),'excerpt':output[:4000].decode(errors='replace'),
-        'logs':str(folder),'session_id':session,'tool_call_id':tool},before['source_state']==after['source_state'] and not pipeline)
+        'logs':str(folder),'session_id':session,'tool_call_id':tool},before['source_state']==after['source_state'] and not pipeline,after)
 
 def current_receipt(ctx,repo,rid):
     if not re.fullmatch('[a-f0-9]{64}',rid):raise ValueError('Invalid receipt ID')
+    repo=checkout(repo)
     r=load(ctx.local(repo)/'receipts'/f'{rid}.json')
     if not r or not r['verified']:raise ValueError('Receipt is absent or unverified')
-    if r['repository']['source_state']!=provenance(repo)['source_state']:raise ValueError('Receipt is stale')
-    if r['kind']=='source' and sha(source_path(repo,r['path']).read_bytes())!=r['source_hash']:raise ValueError('Source receipt is stale')
+    recorded=r['repository']
+    if r['kind']=='source' and recorded.get('source_scope')=='file':
+        current=provenance(repo,path=r['path'])
+        if any(current[key]!=recorded[key] for key in ('git_common_dir','branch','head')):
+            raise ValueError('Source receipt is stale')
+    elif recorded['source_state']!=provenance(repo)['source_state']:
+        raise ValueError('Receipt is stale')
+    if r['kind']=='source':
+        try:data,mode=read_source(source_path(repo,r['path']))
+        except (OSError,ValueError):raise ValueError('Source receipt is stale') from None
+        if sha(data)!=r['source_hash'] or mode!=r.get('source_mode',mode):
+            raise ValueError('Source receipt is stale')
     return r
 
 def finding(ctx,repo,text,receipts,outcome='useful',correction=None,corrects=None):

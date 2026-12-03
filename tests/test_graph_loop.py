@@ -31,8 +31,26 @@ class Loop(unittest.TestCase):
  def test_preserve_existing_settings_later_edits_and_platform_ownership(self):
   settings=self.home/'.claude/settings.json';save(settings,{'model':'user-model','hooks':{'Stop':[{'hooks':[{'type':'command','command':'echo user'}]}]}})
   self.install(('codex',));self.install(('claude',));data=load(settings);data['later']='keep';save(settings,data)
-  install.uninstall(self.ctx);self.assertEqual(load(settings),{'model':'user-model','later':'keep','hooks':{'Stop':[{'hooks':[{'type':'command','command':'echo user'}]}],'SessionStart':[],'UserPromptSubmit':[],'PreToolUse':[],'PostToolUse':[]}})
+  install.uninstall(self.ctx);self.assertEqual(load(settings),{'model':'user-model','later':'keep','hooks':{'Stop':[{'hooks':[{'type':'command','command':'echo user'}]}],'UserPromptSubmit':[],'PreToolUse':[],'PostToolUse':[]}})
   self.assertFalse((self.home/'.agents/skills/graph-loop').exists())
+ def test_interactive_hook_upgrade_preserves_user_groups(self):
+  path=self.home/'.claude/settings.json'
+  command=shlex.join([sys.executable,str(SOURCE/'gl.py'),'--state-dir',str(self.ctx.state),'hook','--harness','claude'])
+  old={'hooks':[{'type':'command','command':command,'timeout':300}]}
+  edited={'hooks':[{'type':'command','command':command,'timeout':45}]}
+  user={'hooks':[{'type':'command','command':'echo user','timeout':2}]}
+  events=('SessionStart','UserPromptSubmit','Stop','PreToolUse','PostToolUse')
+  save(path,{'model':'user-model','hooks':{e:[user,edited if e=='Stop' else old] for e in events}})
+  save(self.ctx.state/'install.json',{'entries':[{'kind':'hook','path':str(path),'key':'hooks/'+e,'owned':old} for e in events]})
+  self.assertEqual(len(self.install(('claude',),dry_run=True)['warnings']),1)
+  self.install(('claude',))
+  groups=load(path)['hooks']
+  self.assertEqual(groups['SessionStart'],[user]);self.assertEqual(groups['Stop'],[user,edited])
+  self.assertEqual(groups['UserPromptSubmit'][1]['hooks'][0]['timeout'],5)
+  self.assertIn('Read',groups['PreToolUse'][1]['matcher'])
+  self.assertIn('Write',groups['PostToolUse'][1]['matcher'])
+  before=path.read_bytes();self.install(('claude',));self.assertEqual(path.read_bytes(),before)
+  install.uninstall(self.ctx);self.assertEqual(load(path)['hooks']['Stop'],[user,edited])
  def test_conflict_backup_and_changed_owned_file(self):
   path=self.home/'.agents/skills/ponytail';path.mkdir(parents=True);(path/'mine').write_text('original')
   with self.assertRaisesRegex(ValueError,'Conflicts'):self.install(('codex',))
@@ -72,14 +90,60 @@ class Loop(unittest.TestCase):
   pipeline=runtime.run_check(self.ctx,self.repo,['sh','-c','false | true']);self.assertFalse(pipeline['verified'])
   (self.repo/'app.py').chmod(0o755)
   with self.assertRaisesRegex(ValueError,'stale'):runtime.current_receipt(self.ctx,self.repo,source['id'])
- def test_native_hook_denied_read_and_mutating_check_not_verified(self):
+ def test_native_hook_scoped_evidence_skips_unrelated_tools_and_shell(self):
   event={'hook_event_name':'PreToolUse','tool_name':'Read','tool_use_id':'read','session_id':'s','tool_input':{'file_path':'app.py'}}
-  hooks.lifecycle(self.ctx,self.repo,'codex',event);hooks.lifecycle(self.ctx,self.repo,'codex',{**event,'hook_event_name':'PostToolUse','tool_response':{'is_error':True,'error':'Read denied'}})
-  self.assertEqual(list((self.ctx.local(self.repo)/'receipts').glob('*.json')),[])
-  event={'hook_event_name':'PreToolUse','tool_name':'Bash','tool_use_id':'check','session_id':'s','tool_input':{'command':'python check.py'}}
-  hooks.lifecycle(self.ctx,self.repo,'codex',event);(self.repo/'app.py').write_text('changed\n')
-  hooks.lifecycle(self.ctx,self.repo,'codex',{**event,'hook_event_name':'PostToolUse','tool_response':{'exit_code':0,'output':'ok'}})
-  r=load(next((self.ctx.local(self.repo)/'receipts').glob('*.json')));self.assertFalse(r['verified'])
+  directory=self.ctx.local(self.repo)
+  with patch('graph_loop.common.snapshot',side_effect=AssertionError('checkout snapshot in tool hook')):
+   hooks.lifecycle(self.ctx,self.repo,'claude',event)
+   post={**event,'hook_event_name':'PostToolUse'}
+   hooks.lifecycle(self.ctx,self.repo,'claude',{**post,'tool_response':{'is_error':True}})
+   self.assertEqual(list((directory/'receipts').glob('*.json')),[])
+   self.assertEqual(list((directory/'tool-pending').glob('*.json')),[])
+   hooks.lifecycle(self.ctx,self.repo,'claude',event)
+   hooks.lifecycle(self.ctx,self.repo,'claude',{**post,'tool_response':{'file':{'content':(self.repo/'app.py').read_text()}}})
+   hooks.lifecycle(self.ctx,self.repo,'codex',{**event,'tool_name':'Bash','tool_input':{'command':'git status'}})
+   hooks.lifecycle(self.ctx,self.repo,'codex',{**post,'tool_name':'Bash','tool_response':{'exit_code':0,'output':'ok'}})
+   with patch('graph_loop.hooks.checkout',side_effect=AssertionError('irrelevant tool looked up checkout')):
+    hooks.lifecycle(self.ctx,self.repo,'claude',{**event,'tool_name':'Grep'})
+   [receipt]=(directory/'receipts').glob('*.json')
+   record=load(receipt);self.assertTrue(record['verified']);self.assertEqual(record['repository']['source_scope'],'file')
+   (self.repo/'unrelated.py').write_text('unrelated=1\n')
+   self.assertTrue(runtime.current_receipt(self.ctx,self.repo,record['id'])['verified'])
+   (self.repo/'app.py').chmod(0o755)
+   with self.assertRaisesRegex(ValueError,'stale'):runtime.current_receipt(self.ctx,self.repo,record['id'])
+ def test_interactive_hooks_only_dispatch_local_maintenance(self):
+  directory=self.ctx.local(self.repo)
+  with patch('graph_loop.common.snapshot',side_effect=AssertionError('foreground snapshot')), \
+       patch('graph_loop.hooks.runtime.refresh',side_effect=AssertionError('foreground refresh')), \
+       patch('graph_loop.workers.text',side_effect=AssertionError('foreground model')):
+   for harness in ('codex','claude','opencode'):
+    with patch('graph_loop.hooks.queue_refresh') as queue:
+     for phase in ('SessionStart','UserPromptSubmit','Stop','Idle','ModelContext'):
+      event={'hook_event_name':phase,'session_id':'s','model':'fixture','last_assistant_message':'done'}
+      self.assertEqual(hooks.lifecycle(self.ctx,self.repo,harness,event),{})
+     self.assertEqual([c.kwargs.get('after_edit',False) for c in queue.call_args_list],[False,True,True])
+  with lock(directory/'hook-refresh.lock'):
+   hooks.queue_refresh(self.ctx,self.repo,directory)
+   self.assertFalse((directory/'meta.json').exists())
+  real_popen=subprocess.Popen
+  launches=[]
+  def record_launch(argv,**kw):
+   process=real_popen(argv,**kw)
+   if argv[-1]=='hook-refresh':launches.append(process)
+   return process
+  with patch('graph_loop.hooks.subprocess.Popen',side_effect=record_launch):
+   hooks.queue_refresh(self.ctx,self.repo,directory)
+   hooks.queue_refresh(self.ctx,self.repo,directory)
+   launches[0].wait(timeout=10);self.assertEqual(launches[0].returncode,0)
+   hooks.queue_refresh(self.ctx,self.repo,directory)
+   hooks.queue_refresh(self.ctx,self.repo,directory,after_edit=True)
+   self.assertEqual(len(launches),1)
+   (self.repo/'app.py').write_text('def updated(): return 8\n')
+   hooks.lifecycle(self.ctx,self.repo,'claude',{'hook_event_name':'PostToolUse','tool_name':'Edit'})
+   hooks.lifecycle(self.ctx,self.repo,'claude',{'hook_event_name':'Stop'})
+   launches[1].wait(timeout=10);self.assertEqual(launches[1].returncode,0)
+  self.assertTrue(runtime.status(self.ctx,self.repo)['current'])
+  self.assertTrue(any(n['label']=='updated()' for n in load(directory/'graph.json')['nodes']))
  def test_documents_complete_coverage_reuse_stale_and_pending(self):
   p=self.repo/'spec.md';p.write_text('A complete behavior contract.\n')
   def extract(ctx,harness,task,prompt,**kw):
@@ -88,6 +152,15 @@ class Loop(unittest.TestCase):
     'nodes':[{'id':'behavior','label':'behavior','path':item['path'],'line':1,'source_hash':item['source_hash']}],'links':[]})
   with patch('graph_loop.workers.text',side_effect=extract) as mock:
    runtime.refresh(self.ctx,self.repo);runtime.refresh(self.ctx,self.repo);self.assertEqual(mock.call_count,1)
+  directory=self.ctx.local(self.repo)
+  with patch('graph_loop.workers.text',side_effect=AssertionError('code query invoked model')):
+   unchanged=(directory/'graph.json').stat().st_mtime_ns
+   runtime.refresh(self.ctx,self.repo,semantic=False)
+   self.assertEqual((directory/'graph.json').stat().st_mtime_ns,unchanged)
+   (self.repo/'other.py').write_text('def other(): return 8\n')
+   response=runtime.query(self.ctx,self.repo,'query',['other.py'])
+   self.assertIn('other.py',response['observation'])
+   self.assertTrue(any(n['label']=='behavior' for n in load(directory/'graph.json')['nodes']))
   with self.assertRaises(ValueError):runtime.check_semantic({'coverage':[]},[])
   p.write_text('Changed complete contract.\n')
   with patch('graph_loop.workers.text',return_value='{"coverage":[]}'):

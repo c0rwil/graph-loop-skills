@@ -1,0 +1,32 @@
+{
+  "id": "interactive-hooks",
+  "objective": "Keep Graph Loop maintenance off the interactive path across all three installed harnesses.",
+  "changes": [],
+  "acceptance": [
+    {
+      "id": "HOOK-1",
+      "description": "Prompt, completion, irrelevant tools and repeated OpenCode model requests do no foreground graph or model work. Code refreshes run independently of prompts and coalesce per checkout.",
+      "repositories": {"bundle": ["python3", "scripts/validate.py"]}
+    },
+    {
+      "id": "HOOK-2",
+      "description": "Shunt and scoped native read receipts still work. Explicit checks retain whole-checkout provenance. Stale or unsupported evidence cannot become a verified result.",
+      "repositories": {"bundle": ["python3", "scripts/validate.py"]}
+    },
+    {
+      "id": "HOOK-3",
+      "description": "Queries refresh requested code without model calls. Existing valid document extraction survives code refresh, and semantic extraction and finding reflection remain available on request.",
+      "repositories": {"bundle": ["python3", "scripts/validate.py"]}
+    },
+    {
+      "id": "HOOK-4",
+      "description": "The installed adapters and managed hook settings update without duplicates or changes to unrelated hooks, settings, providers, or workspace state.",
+      "repositories": {"bundle": ["python3", "scripts/validate.py"]}
+    },
+    {
+      "id": "HOOK-5",
+      "description": "The update script previews without writes, fast-forwards a clean tracked checkout, and uses the new installer with saved settings. Dirty checkouts, diverged branches, and installation conflicts are preserved.",
+      "repositories": {"bundle": ["python3", "scripts/validate.py"]}
+    }
+  ]
+}

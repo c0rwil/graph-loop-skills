@@ -5,6 +5,14 @@ from pathlib import Path
 from .common import *
 
 MARKER='graph-loop-skills'
+WORKFLOW=(
+    'For coding tasks, use the graph-loop skill. Define acceptance criteria and use a shared spec for '
+    'substantial cross-repo changes. Use the graph for navigation, confirm source, make the smallest '
+    'coherent change, and run relevant checks. Use graph-loop read and check for verified receipts. '
+    'Save meaningful findings and request semantic refresh when relevant. Follow repository instructions.'
+)
+PRE_TOOLS='Read|read|read_file|Bash|bash|exec_command|shell'
+POST_TOOLS=PRE_TOOLS+'|apply_patch|Edit|edit|MultiEdit|multiedit|multi_edit|NotebookEdit|Write|write|write_file'
 
 def locations(home,isolated=False):
     def path(env,default):
@@ -33,6 +41,7 @@ class Plan:
     def __init__(self,ctx,replace=False):
         self.ctx=ctx;self.replace=replace;self.old=load(ctx.state/'install.json',{'entries':[]})
         self.entries=[];self.actions=[];self.conflicts=[];self.warnings=[]
+        self.retired=set()
     def previous(self,path,kind,key=None):
         return next((e for e in self.old['entries'] if e['path']==str(path) and e['kind']==kind and e.get('key')==key),None)
     def file(self,path,data=None,target=None):
@@ -86,25 +95,45 @@ class Plan:
         path=Path(path);data=load(path,{})
         values=data.setdefault(key,[])
         if not isinstance(values,list):raise ValueError('Expected configuration array: '+key)
-        if value not in values:values.append(value)
+        changed=value not in values
+        if changed:values.append(value)
         old_action=next((a for a in self.actions if a[0]=='json' and a[1]==path),None)
         if old_action:
             self.actions.remove(old_action);combined=old_action[2];combined[key]=values;data=combined
-        self.actions.append(('json',path,data))
+        if changed or old_action:self.actions.append(('json',path,data))
         self.entries.append({'kind':'list','path':str(path),'key':key,'owned':value})
-    def hooks(self,path,command,events):
+    def hooks(self,path,command):
         path=Path(path);data=load(path,{})
-        for event in events:
+        settings=data.setdefault('hooks',{})
+        events={'SessionStart':None,'UserPromptSubmit':None,'Stop':None,
+                'PreToolUse':PRE_TOOLS,'PostToolUse':POST_TOOLS}
+        changed=False
+        for event,matcher in events.items():
             key='hooks/'+event
-            groups=data.get('hooks',{}).get(event,[])
+            groups=settings.get(event,[])
             prior=self.previous(path,'hook',key)
             owned=prior.get('owned') if prior else None
             clean=[g for g in groups if g!=owned]
-            value={'hooks':[{'type':'command','command':command,'timeout':300}]}
-            if value not in clean:clean.append(value)
-            data.setdefault('hooks',{})[event]=clean
-            self.entries.append({'kind':'hook','path':str(path),'key':key,'owned':value})
-        self.actions.append(('json',path,data))
+            if event=='SessionStart':
+                if prior and owned in groups:self.retired.add(('hook',str(path),key))
+            else:
+                value={'hooks':[{'type':'command','command':command,'timeout':5}]}
+                if matcher:value['matcher']='^('+matcher+')$'
+                old_commands={h.get('command') for h in (owned or {}).get('hooks',[])}
+                if value not in clean and any(
+                    h.get('command') in old_commands|{command} for g in clean for h in g.get('hooks',[])
+                ):
+                    self.warnings.append(str(path)+':'+key+' has an edited Graph Loop hook; kept as configured')
+                else:
+                    if value not in clean:
+                        # Keep the relative order of other hooks on upgrade.
+                        clean.insert(groups.index(owned) if owned in groups else len(clean),value)
+                    self.entries.append({'kind':'hook','path':str(path),'key':key,'owned':value})
+            if clean!=groups:
+                changed=True
+                if clean:settings[event]=clean
+                else:settings.pop(event,None)
+        if changed:self.actions.append(('json',path,data))
     def execute(self):
         if self.conflicts:raise ValueError('Conflicts (use --replace for preserved backups): '+', '.join(self.conflicts))
         for kind,path,value in self.actions:
@@ -118,7 +147,7 @@ class Plan:
                 path.symlink_to(os.path.relpath(value,path.parent),target_is_directory=Path(value).is_dir())
             elif kind=='json':save(path,value)
             else:atomic(path,value)
-        keys={(e['kind'],e['path'],e.get('key')) for e in self.entries}
+        keys={(e['kind'],e['path'],e.get('key')) for e in self.entries}|self.retired
         retained=[e for e in self.old['entries'] if (e['kind'],e['path'],e.get('key')) not in keys]
         save(self.ctx.state/'install.json',{'entries':retained+self.entries,'source':str(SOURCE),'at':now()})
 
@@ -126,10 +155,11 @@ def provider_options(ctx,harness):
     cfg=ctx.config();choice={**cfg.get('provider',{}),**cfg.get('provider',{}).get('platforms',{}).get(harness,{})}
     return choice
 
-def install(ctx,platforms,provider,skills_dir=None,graphify_path=None,skip_deps=False,isolated=False,replace=False,dry_run=False):
+def install(ctx,platforms,provider,skills_dir=None,graphify_path=None,skip_deps=False,isolated=False,replace=False,dry_run=False,*,config_dirs=None):
     validate_config(provider)
-    dirs=locations(ctx.home,isolated);central=Path(skills_dir).expanduser().resolve() if skills_dir else (ctx.home/'.local/share/graph-loop/skills').resolve()
-    if isolated and (not central.is_relative_to(ctx.home) or not ctx.state.is_relative_to(ctx.home)):
+    dirs=locations(ctx.home,isolated) if config_dirs is None else {h:Path(path).resolve() for h,path in config_dirs.items()}
+    central=Path(skills_dir).expanduser().resolve() if skills_dir else (ctx.home/'.local/share/graph-loop/skills').resolve()
+    if isolated and any(not path.is_relative_to(ctx.home) for path in (central,ctx.state,*dirs.values())):
         raise ValueError('Isolated home paths must stay inside --home')
     if ctx.state.is_relative_to(SOURCE) or central.is_relative_to(SOURCE):raise ValueError('Runtime state and central skills must be outside the repository')
     selected=list(dict.fromkeys(['opencode','codex','claude'] if 'all' in platforms else platforms))
@@ -141,13 +171,12 @@ def install(ctx,platforms,provider,skills_dir=None,graphify_path=None,skip_deps=
     plan.file(ctx.home/'.local/bin/graph-loop',target=SOURCE/'gl.py')
     common=[sys.executable,str(SOURCE/'gl.py'),'--state-dir',str(ctx.state)]
     mcp={'command':sys.executable,'args':common[1:]+['mcp']}
-    kickoff=(SOURCE/'prompts/kickoff.md').read_text().replace('$REQUEST','').replace('$SPEC','')
     for h in selected:
         folder=dirs[h]
         skills=(ctx.home/'.agents/skills') if h=='codex' else folder/'skills'
         for name in SKILLS:plan.file(skills/name,target=central/name)
         instructions=folder/('AGENTS.md' if h=='codex' else 'CLAUDE.md' if h=='claude' else 'AGENTS.md')
-        plan.structured(instructions,lambda text:block(text,'workflow',kickoff),'workflow')
+        plan.structured(instructions,lambda text:block(text,'workflow',WORKFLOW),'workflow')
         command=shlex.join(common+['hook','--harness',h])
         if h=='codex':
             file=folder/'config.toml';original=file.read_text() if file.exists() else ''
@@ -156,9 +185,9 @@ def install(ctx,platforms,provider,skills_dir=None,graphify_path=None,skip_deps=
                 plan.conflicts.append(str(file)+':mcp_servers.graph_loop')
             body='[mcp_servers.graph_loop]\ncommand = '+json.dumps(mcp['command'])+'\nargs = '+json.dumps(mcp['args'])
             plan.structured(file,lambda text:block(text,'mcp',body),'mcp')
-            plan.hooks(folder/'hooks.json',command,['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','Stop'])
+            plan.hooks(folder/'hooks.json',command)
         elif h=='claude':
-            plan.hooks(folder/'settings.json',command,['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','Stop'])
+            plan.hooks(folder/'settings.json',command)
             # This is Claude's documented user MCP store; leave all authentication untouched.
             store=ctx.home/'.claude.json' if folder==ctx.home/'.claude' else folder/'.claude.json'
             plan.json(store,'mcpServers/graph_loop',mcp)
@@ -182,7 +211,8 @@ def install(ctx,platforms,provider,skills_dir=None,graphify_path=None,skip_deps=
     plan.file(ctx.state/'provider.json',data=json.dumps(provider,indent=2)+'\n')
     report={'platforms':selected,'provider':provider['provider'],'source':str(SOURCE),'skills':list(SKILLS),
             'state':str(ctx.state),'central_skills':str(central),'actions':[{'kind':k,'path':str(p)} for k,p,_ in plan.actions],
-            'conflicts':plan.conflicts,'dry_run':dry_run,'native_defaults':'preserved; use graph-loop launch for selected provider'}
+            'conflicts':plan.conflicts,'warnings':plan.warnings,'dry_run':dry_run,
+            'native_defaults':'preserved; use graph-loop launch for selected provider'}
     if isolated:
         for kind,path,value in plan.actions:
             if not path.parent.resolve().is_relative_to(ctx.home) or (path.is_symlink() and not path.resolve().is_relative_to(ctx.home) and kind!='link'):raise ValueError('Installation target escapes isolated home')
